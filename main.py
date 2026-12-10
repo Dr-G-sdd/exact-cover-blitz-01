@@ -18,6 +18,18 @@
 # mask that row leaves behind.  No cover is ever enumerated in full:
 # the search only ever keeps the best cover found for each mask.
 #
+# Speed notes (profiled on p1-practice): the MRV scan dominates, so
+# (1) each column's rows are stored as parallel (index, mask) tuples,
+# so the scan tests row masks directly without an index indirection;
+# (2) while counting a column's usable rows the count stops as soon as
+# it reaches the current best — a column that cannot beat the best
+# need not be counted fully, and reaching the best proves it is not
+# a dead end; (3) a candidate cover is built by inserting the chosen
+# row into the already-sorted suffix (bisect) instead of re-sorting;
+# (4) the winning column is scanned once, yielding (row, mask) pairs
+# straight into the recursion, instead of materialising a candidate
+# list first and looking the masks up again.
+#
 # I/O: the grader mounts one test case at /input/<id>.in and expects the
 # answers at /output/<id>.out (directories passed as MAKEFUN_INPUT_DIR /
 # MAKEFUN_OUTPUT_DIR, defaulting to /input and /output).  Standard input
@@ -26,6 +38,7 @@
 # when /input does not exist.
 import os
 import sys
+from bisect import bisect_left
 from functools import lru_cache
 
 
@@ -34,30 +47,36 @@ def solve_instance(R, C, row_masks):
     covering columns 0..C-1 exactly once, or None if there is no cover."""
     full = (1 << C) - 1
 
-    # col_rows[c] = row indices covering column c.
-    col_rows = [[] for _ in range(C)]
+    # Per column, the (row index, row mask) pairs covering it, in
+    # ascending row order.  Two parallel tuples so the MRV scan can test
+    # masks directly and the candidate loop gets both at once.
+    col_idx = [[] for _ in range(C)]
+    col_msk = [[] for _ in range(C)]
     for i, m in enumerate(row_masks):
         mm = m
         while mm:
             b = mm & -mm
-            col_rows[b.bit_length() - 1].append(i)
+            c = b.bit_length() - 1
+            col_idx[c].append(i)
+            col_msk[c].append(m)
             mm ^= b
     # A column no row covers makes the instance unsolvable at once.
     for c in range(C):
-        if not col_rows[c]:
+        if not col_idx[c]:
             return None
 
-    masks = tuple(row_masks)
-    cols = tuple(tuple(v) for v in col_rows)
+    idx = tuple(tuple(v) for v in col_idx)
+    msk = tuple(tuple(v) for v in col_msk)
 
     @lru_cache(maxsize=None)
     def solve(mask):
         if mask == 0:
             return ()
         # MRV: the uncovered column with the fewest usable rows.  Count
-        # first (no list built per column) and materialise the candidate
-        # list only for the winning column; ~mask is hoisted out of the
-        # per-row test.
+        # each column's usable rows, but stop as soon as the count
+        # reaches the current best: such a column cannot win, and
+        # reaching the best proves it is not a dead end.  ~mask is
+        # hoisted out of the per-row test.
         not_mask = ~mask
         best_col = -1
         best_n = 0
@@ -65,10 +84,13 @@ def solve_instance(R, C, row_masks):
         while m:
             b = m & -m
             c = b.bit_length() - 1
+            limit = best_n if best_col >= 0 else 0
             n = 0
-            for r in cols[c]:
-                if masks[r] & not_mask == 0:
+            for rm in msk[c]:
+                if rm & not_mask == 0:
                     n += 1
+                    if limit and n >= limit:
+                        break
             if n == 0:
                 return None
             if best_col < 0 or n < best_n:
@@ -77,12 +99,16 @@ def solve_instance(R, C, row_masks):
                 if n == 1:
                     break
             m ^= b
-        best_rows = [r for r in cols[best_col] if masks[r] & not_mask == 0]
         best = None
-        for r in best_rows:
-            sub = solve(mask ^ masks[r])
+        for r, rm in zip(idx[best_col], msk[best_col]):
+            if rm & not_mask:
+                continue
+            sub = solve(mask ^ rm)
             if sub is not None:
-                cand = tuple(sorted((r,) + sub))
+                # sub is sorted: insert r at its place instead of
+                # re-sorting the whole candidate.
+                i = bisect_left(sub, r)
+                cand = sub[:i] + (r,) + sub[i:]
                 if best is None or cand < best:
                     best = cand
         return best
